@@ -162,8 +162,8 @@ fn poll_keyboard(ctx: &mut PollContext, rpid: u16) {
     }
     // After the link has been idle the first request can be lost while it wakes up.
     let Some(b) = raw_query(&d, CMD_BATTERY, 400).or_else(|| raw_query(&d, CMD_BATTERY, 400)).and_then(|r| parse_keyboard(&r)) else {
-        if !st.answered.contains(&kb) {
-            st.retry.insert(kb, Instant::now() + KB_RETRY_AFTER);
+        if !st.answered.contains(&kb) { // fixes keychron disconnects
+            st.retry.insert(kb, Instant::now() + KB_RETRY_AFTER); 
         }
         return;
     };
