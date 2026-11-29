@@ -139,6 +139,33 @@ struct KbState {
     answered: HashSet<u16>,
 }
 
+const K10_HE_ANSI: u16 = 0x0EA0;
+
+fn lists_k10_ansi(slots: &[u8]) -> bool {
+    slots.starts_with(&[CMD_SLOTS]) && slots.len() >= 2 && slots[2..].chunks_exact(5)
+        .take(usize::from(slots[1]).min(5))
+        .any(|slot| slot[..4] == [0x34, 0x34, 0xA0, 0x0E])
+}
+
+fn parse_k10_push(report: &[u8]) -> Option<KeyboardReading> {
+    // OutersGIT firmware: transport 4 = 2.4 GHz, model 1 = K10 HE.
+    if report.get(5..7)? != [4, 1] {
+        return None;
+    }
+    parse_keyboard(report)
+}
+
+fn listen_k10(d: &HidDev) -> Option<KeyboardReading> {
+    // Firmware pushes about every two seconds. Keep this handle open for one full interval.
+    let deadline = Deadline::in_ms(2600);
+    while !deadline.passed() {
+        if let Some(reading) = parse_k10_push(&d.read(deadline.left_ms())?) {
+            return Some(reading);
+        }
+    }
+    None
+}
+
 static KB: Mutex<Option<KbState>> = Mutex::new(None);
 
 fn poll_keyboard(ctx: &mut PollContext, rpid: u16) {
@@ -148,7 +175,13 @@ fn poll_keyboard(ctx: &mut PollContext, rpid: u16) {
     let mut guard = KB.lock().unwrap_or_else(|e| e.into_inner());
     let st = guard.get_or_insert_with(|| KbState { retry: HashMap::new(), answered: HashSet::new() });
     let key = |pid: u16| format!("keychron-kb:{}", hex4(pid));
-    let Some(kb) = parse_slots(&slots) else {
+    let active = parse_slots(&slots);
+    let push = if active == Some(K10_HE_ANSI) || (active.is_none() && lists_k10_ansi(&slots)) {
+        listen_k10(&d)
+    } else {
+        None
+    };
+    let Some(kb) = active.or_else(|| push.as_ref().map(|_| K10_HE_ANSI)) else {
         // Keyboard off, asleep or on its cable.
         let off: Vec<u16> = st.answered.iter().copied().collect();
         drop(guard);
@@ -157,11 +190,13 @@ fn poll_keyboard(ctx: &mut PollContext, rpid: u16) {
         }
         return;
     };
-    if st.retry.get(&kb).is_some_and(|t| Instant::now() < *t) {
+    if push.is_none() && st.retry.get(&kb).is_some_and(|t| Instant::now() < *t) {
         return;
     }
     // After the link has been idle the first request can be lost while it wakes up.
-    let Some(b) = raw_query(&d, CMD_BATTERY, 400).or_else(|| raw_query(&d, CMD_BATTERY, 400)).and_then(|r| parse_keyboard(&r)) else {
+    let Some(b) = push.or_else(|| {
+        raw_query(&d, CMD_BATTERY, 400).or_else(|| raw_query(&d, CMD_BATTERY, 400)).and_then(|r| parse_keyboard(&r))
+    }) else {
         if !st.answered.contains(&kb) { // fixes keychron disconnects
             st.retry.insert(kb, Instant::now() + KB_RETRY_AFTER); 
         }
@@ -232,6 +267,18 @@ pub fn poll(ctx: &mut PollContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn k10_push_while_slot_is_asleep() {
+        assert!(lists_k10_ansi(&[0xB2, 1, 0x34, 0x34, 0xA0, 0x0E, 0]));
+        assert!(!lists_k10_ansi(&[0xB2, 0, 0x34, 0x34, 0xA0, 0x0E, 0]));
+        let mut report = [0xA4, 79, 0x69, 0x0F, 0, 4, 1];
+        assert_eq!(parse_k10_push(&report).unwrap().millivolts, 3945);
+        report[4] = 1;
+        assert!(parse_k10_push(&report).unwrap().charging);
+        report[6] = 3;
+        assert!(parse_k10_push(&report).is_none());
+    }
 
     fn mouse_reply(vid: u16, pid: u16, level: u8, chg: u8) -> Vec<u8> {
         let mut r = vec![0u8; 1001];
